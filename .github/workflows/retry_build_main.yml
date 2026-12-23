@@ -1,0 +1,90 @@
+name: 5. Build Trio, retry until GitHub has a Mac
+run-name: Build Trio with retries (${{ github.ref_name }})
+
+# Starts "4. Build Trio" and starts it again each time GitHub had no Mac free
+# ("The job was not acquired by Runner"). Stops at the first successful build,
+# at any real build error, or after about 5 hours. Start by hand.
+on:
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+concurrency:
+  group: build-trio-retry
+
+jobs:
+  retry:
+    name: Retry until a Mac is free
+    runs-on: ubuntu-26.04
+    timeout-minutes: 355
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      BRANCH: ${{ github.ref_name }}
+      LAST_START_SECONDS: 17400 # no new attempt after 4 h 50 min
+      POLL: 30
+      PAUSE: 120
+    steps:
+      - name: Build Trio, retry while no Mac is free
+        shell: bash
+        run: |
+          set -uo pipefail
+          runs="repos/$GH_REPO/actions/workflows/build_trio.yml/runs?event=workflow_dispatch&per_page=1"
+          say() { echo "$(date -u +%H:%M) UTC: $*"; }
+          note() { say "$*"; echo "- $*" >> "$GITHUB_STEP_SUMMARY"; }
+
+          attempt=0
+          while [ $SECONDS -lt "$LAST_START_SECONDS" ]; do
+            attempt=$((attempt + 1))
+            before=$(gh api "$runs" --jq '.workflow_runs[0].id // 0') || { sleep "$POLL"; continue; }
+            if ! gh workflow run build_trio.yml --ref "$BRANCH"; then
+              echo "::error::Could not start '4. Build Trio'. Check that it is enabled under Actions."
+              exit 1
+            fi
+
+            id=$before
+            for _ in $(seq 20); do
+              sleep "$POLL"
+              id=$(gh api "$runs" --jq '.workflow_runs[0].id // 0') || id=$before
+              [ "$id" != "$before" ] && break
+            done
+            if [ "$id" = "$before" ]; then
+              echo "::error::'4. Build Trio' was started but never showed up. Look under Actions."
+              exit 1
+            fi
+            url="https://github.com/$GH_REPO/actions/runs/$id"
+            say "Attempt $attempt: $url"
+
+            result=""
+            while [ -z "$result" ] || [ "$result" = "null" ]; do
+              sleep "$POLL"
+              result=$(gh api "repos/$GH_REPO/actions/runs/$id" --jq '.conclusion') || result=""
+            done
+
+            if [ "$result" = "success" ]; then
+              note "Attempt $attempt succeeded. The new build is on its way to TestFlight: $url"
+              exit 0
+            fi
+
+            # Retry only when GitHub itself says that no runner was available.
+            no_mac=false
+            for job in $(gh api "repos/$GH_REPO/actions/runs/$id/jobs" \
+                --jq '.jobs[] | select(.name == "Build" and .conclusion == "cancelled" and (.runner_id // 0) == 0) | .id'); do
+              if gh api "repos/$GH_REPO/check-runs/$job/annotations" --jq '.[].message' \
+                  | grep "was not acquired by Runner" > /dev/null; then
+                no_mac=true
+              fi
+            done
+            if [ "$no_mac" != "true" ]; then
+              note "Attempt $attempt stopped for another reason than a missing Mac: $url"
+              echo "::error::The build failed for another reason than a missing Mac. See $url"
+              exit 1
+            fi
+            note "Attempt $attempt: no Mac free."
+            sleep "$PAUSE"
+          done
+          echo "::error::GitHub had no Mac free in $attempt attempts. Start this workflow again later."
+          exit 1
